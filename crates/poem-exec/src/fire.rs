@@ -8,6 +8,7 @@ pub mod descriptor;
 pub mod fallback;
 pub mod packing;
 pub mod sink;
+pub mod token_span;
 pub mod walk;
 
 pub use compose::{
@@ -24,6 +25,7 @@ pub use packing::{
     groups_of, guest_rows, pack,
 };
 pub use sink::{At, Cursor, EagerSink, EventId, Sink};
+pub use token_span::token_span;
 pub use walk::{Filter, Phases, Regions, Units, walk, walk_phases, walk_regions};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

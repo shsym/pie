@@ -2022,8 +2022,13 @@ impl<'c> Run<'c> {
                 ));
             }
         }
-        let span = self.window()?.span;
-        self.slice(handle, span.row_offset, span.rows)
+        let tokens = self.window()?.token_rows().map_err(|fault| {
+            run_fault(format!(
+                "region {} reads the fire's token tables: {fault}",
+                self.at_region()
+            ))
+        })?;
+        self.slice(handle, tokens.row_offset, tokens.rows)
     }
 
     pub(crate) fn at_region(&self) -> u32 {
@@ -2251,33 +2256,21 @@ impl<'c> Run<'c> {
             return Ok(handle);
         };
         let seated = self.window()?;
-        let window = seated.span;
-        let patch = seated.patch;
-        let (skip, keep) = match shape.first() {
-            Some(Dim::Tokens) => (window.row_offset, window.rows),
-            Some(Dim::TokensTimes(k)) => (window.row_offset * k, window.rows * k),
-            Some(Dim::Lanes) => (window.lane_offset, window.lanes),
-            Some(Dim::LanesPlus(k)) => (window.lane_offset, window.lanes + k),
-            Some(Dim::Readouts) => {
-                readout_span(&self.fire.readout_indptr, window.lane_offset, window.lanes)
-            }
-            Some(Dim::Const(_)) | None => return Ok(handle),
-            // A capturing lane's row lies in its program's guest region, never cut here.
-            Some(Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages) => return Ok(handle),
-            Some(Dim::Patches) => (patch.row_offset, patch.rows),
-            Some(Dim::Images) => (patch.lane_offset, patch.lanes),
-            Some(Dim::ImagesPlus(k)) => (patch.lane_offset, patch.lanes + k),
-            Some(Dim::Voxels) => (seated.voxel.row_offset, seated.voxel.rows),
-            Some(&Dim::VoxelsScaled(n, d)) => {
-                poem_ir::value::scaled_span(n, d, seated.voxel.row_offset, seated.voxel.rows)
-            }
-            Some(Dim::Clips) => (seated.voxel.lane_offset, seated.voxel.lanes),
-            Some(Dim::ClipsPlus(k)) => (seated.voxel.lane_offset, seated.voxel.lanes + k),
-            Some(&Dim::Ragged { num, den, .. }) => {
-                poem_ir::value::scaled_span(num, den, window.row_offset, window.rows)
-            }
-        };
-        self.slice(handle, skip, keep)
+        let readouts =
+            |lane_offset, lanes| readout_span(&self.fire.readout_indptr, lane_offset, lanes);
+        match seated.rows_of(shape.first(), readouts) {
+            Ok(Some((skip, keep))) => self.slice(handle, skip, keep),
+            Ok(None) => Ok(handle),
+            Err(fault) => Err(self.token_fault(id, fault)),
+        }
+    }
+
+    fn token_fault(&self, id: ValueId, fault: String) -> crate::kernels_metal::Error {
+        run_fault(format!(
+            "value {} holds token rows in region {}: {fault}",
+            id.0,
+            self.at_region()
+        ))
     }
 
     fn compacted(&self, id: ValueId, handle: Tensor) -> Ran<Tensor> {
@@ -2421,15 +2414,9 @@ impl<'c> Run<'c> {
         let Ty::Tensor { shape, .. } = &self.values[rows.0 as usize].ty else {
             return Ok(0);
         };
-        Ok(match shape.first() {
-            Some(Dim::Tokens) => seated.span.row_offset,
-            Some(Dim::Patches) => seated.patch.row_offset,
-            Some(Dim::Voxels) => seated.voxel.row_offset,
-            Some(&Dim::VoxelsScaled(n, d)) => {
-                poem_ir::value::scaled_span(n, d, seated.voxel.row_offset, seated.voxel.rows).0
-            }
-            _ => 0,
-        })
+        seated
+            .first_row(shape.first())
+            .map_err(|fault| self.token_fault(rows, fault))
     }
 
     /// The row `grid` addresses `rows`' row 0 at: the fire's grids hold fire-wide rows, so the
@@ -2447,11 +2434,12 @@ impl<'c> Run<'c> {
         let Ty::Tensor { shape, .. } = &self.values[rows.0 as usize].ty else {
             return Ok(0);
         };
-        Ok(match shape.first() {
-            Some(Dim::Tokens) => seated.span.row_offset,
-            Some(Dim::Voxels) => seated.voxel.row_offset,
-            _ => 0,
-        })
+        match shape.first() {
+            first @ Some(Dim::Tokens | Dim::Voxels) => seated
+                .first_row(first)
+                .map_err(|fault| self.token_fault(rows, fault)),
+            _ => Ok(0),
+        }
     }
 
     /// Whether `id`, a value the trace computes, holds an arena slot: one
@@ -3208,7 +3196,11 @@ impl<'c> Run<'c> {
     pub(crate) fn recurrent(&self, id: ValueId) -> Ran<RecurrentPool> {
         Ok(match self.cache(id)? {
             CachePool::Recurrent(pool) => RecurrentPool {
-                slots: self.cut_rows(pool.slots)?,
+                // A lane table, not token rows: cut as it always was.
+                slots: {
+                    let span = self.window()?.span;
+                    self.slice(pool.slots, span.row_offset, span.rows)?
+                },
                 ..*pool
             },
             CachePool::Kv(_) => {

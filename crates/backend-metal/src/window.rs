@@ -1,9 +1,9 @@
 use crate::kernels_metal::Tensor;
 use poem_compiler::CompiledModel;
-use poem_exec::fire::{MaskSpan, WindowTable, fallback};
+use poem_exec::fire::{MaskSpan, WindowTable, fallback, token_span};
 use poem_exec::store::check::{self, rebase};
 use poem_exec::store::kv::Geometry;
-use poem_ir::{Dtype, Trace};
+use poem_ir::{Dim, Dtype, Trace};
 
 use crate::device::Handles;
 use crate::device::handles::NIL;
@@ -17,6 +17,72 @@ pub struct Window {
     pub gathered: Option<Gathered>,
     pub patch: MaskSpan,
     pub voxel: MaskSpan,
+    /// The token rows the region's token-rowed values are cut by
+    /// (`poem_exec::fire::token_span`); a gathered window's are its copy's
+    /// rows, its own span.
+    pub tokens: Option<MaskSpan>,
+}
+
+impl Window {
+    /// The token rows this window's token-rowed values and token grids
+    /// stand at; refused where the region has no one cut of them.
+    pub fn token_rows(&self) -> std::result::Result<MaskSpan, String> {
+        self.tokens.ok_or_else(|| {
+            "the region runs over another row axis than tokens, and its classes' token rows \
+             lie in more than one run or it is cut into more than one: no one cut is theirs"
+                .to_string()
+        })
+    }
+
+    /// The fire-wide row a value whose leading dim is `first` starts at in
+    /// this window, for a table or grid that counts the fire's rows.
+    pub fn first_row(&self, first: Option<&Dim>) -> std::result::Result<u32, String> {
+        Ok(match first {
+            Some(Dim::Tokens) => self.token_rows()?.row_offset,
+            Some(Dim::Patches) => self.patch.row_offset,
+            Some(Dim::Voxels) => self.voxel.row_offset,
+            Some(&Dim::VoxelsScaled(n, d)) => {
+                poem_ir::value::scaled_span(n, d, self.voxel.row_offset, self.voxel.rows).0
+            }
+            _ => 0,
+        })
+    }
+
+    /// The rows (first, count) a value whose leading dim is `first` holds
+    /// in this window, `None` for one no window cuts; `readouts` answers
+    /// for the fire's readout rows of the window's lanes.
+    pub fn rows_of(
+        &self,
+        first: Option<&Dim>,
+        readouts: impl FnOnce(u32, u32) -> (u32, u32),
+    ) -> std::result::Result<Option<(u32, u32)>, String> {
+        let (window, patch, voxel) = (self.span, self.patch, self.voxel);
+        Ok(Some(match first {
+            Some(Dim::Tokens) => (self.token_rows()?.row_offset, self.token_rows()?.rows),
+            Some(Dim::TokensTimes(k)) => (
+                self.token_rows()?.row_offset * k,
+                self.token_rows()?.rows * k,
+            ),
+            Some(Dim::Lanes) => (window.lane_offset, window.lanes),
+            Some(Dim::LanesPlus(k)) => (window.lane_offset, window.lanes + k),
+            Some(Dim::Readouts) => readouts(window.lane_offset, window.lanes),
+            Some(Dim::Const(_)) | None => return Ok(None),
+            // A capturing lane's row lies in its program's guest region, never cut here.
+            Some(Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages) => return Ok(None),
+            Some(Dim::Patches) => (patch.row_offset, patch.rows),
+            Some(Dim::Images) => (patch.lane_offset, patch.lanes),
+            Some(Dim::ImagesPlus(k)) => (patch.lane_offset, patch.lanes + k),
+            Some(Dim::Voxels) => (voxel.row_offset, voxel.rows),
+            Some(&Dim::VoxelsScaled(n, d)) => {
+                poem_ir::value::scaled_span(n, d, voxel.row_offset, voxel.rows)
+            }
+            Some(Dim::Clips) => (voxel.lane_offset, voxel.lanes),
+            Some(Dim::ClipsPlus(k)) => (voxel.lane_offset, voxel.lanes + k),
+            Some(&Dim::Ragged { num, den, .. }) => {
+                poem_ir::value::scaled_span(num, den, window.row_offset, window.rows)
+            }
+        }))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +154,7 @@ pub struct Windows {
 fn seat(windows: &mut Vec<Window>, window: Window) -> u32 {
     let same = |held: &Window| {
         held.span == window.span
+            && held.tokens == window.tokens
             && held.gathered.as_ref().map(|g| &g.runs) == window.gathered.as_ref().map(|g| &g.runs)
     };
     let index = match windows.iter().position(same) {
@@ -182,6 +249,7 @@ fn gather_of(runs: &[MaskSpan], indptr_host: &[i32], copies: Copies<'_>) -> Wind
         }),
         patch: MaskSpan::default(),
         voxel: MaskSpan::default(),
+        tokens: None,
     }
 }
 
@@ -250,6 +318,8 @@ impl Windows {
             {
                 let mut gathered = gather_of(&spans, indptr_host, copies);
                 gathered.patch = patch;
+                gathered.tokens =
+                    token_span(axis, gathered.span, spans.len(), classes, &region.mask);
                 of_region.push((runs.len() as u32, 1));
                 runs.push(seat(&mut windows, gathered));
                 continue;
@@ -267,6 +337,7 @@ impl Windows {
                     gathered: None,
                     patch,
                     voxel,
+                    tokens: token_span(axis, span, spans.len(), classes, &region.mask),
                 };
                 runs.push(seat(&mut windows, window));
             }
@@ -416,6 +487,39 @@ mod tests {
                 lanes: 3,
             },
         ])
+    }
+
+    /// An unpatchify's window: a picture's voxels behind a reference
+    /// picture's, its tokens behind the prompt's.
+    #[test]
+    fn a_voxel_window_cuts_token_rows_by_its_token_span_not_its_own() {
+        let rows = |row_offset, rows| MaskSpan {
+            row_offset,
+            rows,
+            lane_offset: 0,
+            lanes: 1,
+        };
+        let mut window = Window {
+            span: rows(12288, 11520),
+            indptr_host: Vec::new(),
+            indptr: Tensor::new(NIL, 0, 1, Dtype::I32),
+            gathered: None,
+            patch: MaskSpan::default(),
+            voxel: rows(12288, 11520),
+            tokens: Some(rows(512, 2880)),
+        };
+        let of = |window: &Window, dim| window.rows_of(Some(&dim), |_, _| (0, 0));
+        assert_eq!(of(&window, Dim::Tokens), Ok(Some((512, 2880))));
+        assert_eq!(of(&window, Dim::TokensTimes(4)), Ok(Some((2048, 11520))));
+        assert_eq!(of(&window, Dim::Voxels), Ok(Some((12288, 11520))));
+        assert_eq!(window.first_row(Some(&Dim::Tokens)), Ok(512));
+        assert_eq!(window.first_row(Some(&Dim::Voxels)), Ok(12288));
+        // No one cut of the token rows: refused, never the voxel span.
+        window.tokens = None;
+        assert!(of(&window, Dim::Tokens).is_err());
+        assert!(window.first_row(Some(&Dim::Tokens)).is_err());
+        assert!(window.token_rows().is_err());
+        assert_eq!(of(&window, Dim::Voxels), Ok(Some((12288, 11520))));
     }
 
     #[test]
